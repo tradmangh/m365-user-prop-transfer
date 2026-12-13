@@ -136,7 +136,9 @@ function Invoke-M365UserDiscovery {
         [Parameter(Mandatory)]
         [string[]]$TargetUsers,
 
-        [string]$OutputPath = ".\output\transfer-manifest.json"
+        [string]$OutputPath = ".\output\transfer-manifest.json",
+
+        [switch]$IncludeExternalShares
     )
 
     $ctx = Get-MgContext
@@ -144,10 +146,18 @@ function Invoke-M365UserDiscovery {
         throw "Not connected to Microsoft Graph. Run Connect-M365TransferSession first."
     }
 
-    Write-Host "[1/5] Resolving source user: $SourceUser" -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $stepLog = {
+        param([int]$Step, [int]$Total, [string]$Msg)
+        $pct = [math]::Round(($Step / $Total) * 100)
+        Write-Progress -Activity "M365 User Discovery ($SourceUser)" -Status $Msg -PercentComplete $pct
+        Write-Host ("[{0}/{1}] ({2:mm\:ss}) {3}" -f $Step, $Total, $sw.Elapsed, $Msg) -ForegroundColor Cyan
+    }
+
+    & $stepLog 1 5 "Resolving source user: $SourceUser"
     $src = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$SourceUser`?`$select=id,displayName,userPrincipalName,mail,proxyAddresses,assignedLicenses,accountEnabled"
 
-    Write-Host "[2/5] Resolving target user(s): $($TargetUsers -join ', ')" -ForegroundColor Cyan
+    & $stepLog 2 5 "Resolving target user(s): $($TargetUsers -join ', ')"
     $targets = foreach ($t in $TargetUsers) {
         $u = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$t`?`$select=id,displayName,userPrincipalName,mail,assignedLicenses,accountEnabled"
         [PSCustomObject]@{
@@ -158,11 +168,11 @@ function Invoke-M365UserDiscovery {
         }
     }
 
-    Write-Host "[3/5] Discovering Group & Team ownerships/memberships..." -ForegroundColor Cyan
+    & $stepLog 3 5 "Discovering Group & Team ownerships/memberships..."
     $ownedObjects = (Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$($src.id)/ownedObjects").value
     $memberOf = (Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$($src.id)/memberOf").value
 
-    Write-Host "[4/5] Discovering OneDrive & SharedWithMe items..." -ForegroundColor Cyan
+    & $stepLog 4 5 "Discovering OneDrive & SharedWithMe items..."
     $drive = $null
     $sharedWithMe = @()
     $isSelf = ($ctx.Account -and ($ctx.Account -ieq $src.userPrincipalName))
@@ -174,19 +184,36 @@ function Invoke-M365UserDiscovery {
             "https://graph.microsoft.com/v1.0/users/$($src.id)/drive?`$select=id,webUrl,quota"
         }
         $drive = Invoke-MgGraphRequest -Method GET -Uri $driveUri
+        if ($drive.quota.used) {
+            Write-Host ("      OneDrive size: {0} GB" -f [math]::Round($drive.quota.used / 1GB, 2)) -ForegroundColor DarkCyan
+        }
     }
     catch {
         Write-Warning "Could not query OneDrive metadata for $SourceUser : $($_.Exception.Message)"
     }
 
     try {
-        $sharedUri = if ($isSelf) {
-            "https://graph.microsoft.com/v1.0/me/drive/sharedWithMe"
+        $extFlag = if ($IncludeExternalShares) { 'true' } else { 'false' }
+        $nextUri = if ($isSelf) {
+            "https://graph.microsoft.com/v1.0/me/drive/sharedWithMe?allowExternal=$extFlag&`$top=50"
         } else {
-            "https://graph.microsoft.com/v1.0/users/$($src.id)/drive/sharedWithMe"
+            "https://graph.microsoft.com/v1.0/users/$($src.id)/drive/sharedWithMe?allowExternal=$extFlag&`$top=50"
         }
-        $sharedRaw = (Invoke-MgGraphRequest -Method GET -Uri $sharedUri).value
-        $sharedWithMe = $sharedRaw | ForEach-Object {
+
+        $allShared = [System.Collections.Generic.List[object]]::new()
+        $page = 0
+        while ($nextUri) {
+            $page++
+            Write-Progress -Activity "M365 User Discovery ($SourceUser)" -Status "Fetching SharedWithMe page $page ($($allShared.Count) items so far)..." -PercentComplete 80
+            Write-Host ("      Fetching SharedWithMe page {0} (allowExternal={1})..." -f $page, $extFlag) -ForegroundColor DarkCyan
+            $resp = Invoke-MgGraphRequest -Method GET -Uri $nextUri
+            if ($resp.value) {
+                foreach ($item in $resp.value) { $allShared.Add($item) }
+            }
+            $nextUri = $resp.'@odata.nextLink'
+        }
+
+        $sharedWithMe = $allShared | ForEach-Object {
             $ownerEmail = $_.remoteItem.shared.owner.user.email
             if (-not $ownerEmail) { $ownerEmail = $_.remoteItem.createdBy.user.email }
             [PSCustomObject]@{
@@ -209,7 +236,8 @@ function Invoke-M365UserDiscovery {
         }
     }
 
-    Write-Host "[5/5] Building Transfer Manifest..." -ForegroundColor Cyan
+    & $stepLog 5 5 "Building Transfer Manifest..."
+    Write-Progress -Activity "M365 User Discovery ($SourceUser)" -Completed
     $manifest = [PSCustomObject]@{
         schemaVersion = '1.0'
         generatedAt   = (Get-Date).ToString('o')

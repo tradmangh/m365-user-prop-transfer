@@ -38,6 +38,7 @@ param(
 
     [switch]$UseDeviceCode,
     [switch]$ForceReauth,
+    [switch]$IncludeExternalShares,
     [switch]$SendNotifications,
     [switch]$RemoveSourceOwner,
     [switch]$IncludeExchange
@@ -53,7 +54,7 @@ switch ($Phase) {
             throw "-SourceUser and -TargetUsers are required for -Phase Discover."
         }
         Connect-M365TransferSession -Mode $Mode -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -UseDeviceCode:$UseDeviceCode -ForceReauth:$ForceReauth -IncludeExchange:$IncludeExchange
-        $manifest = Invoke-M365UserDiscovery -Mode $Mode -SourceUser $SourceUser -TargetUsers $TargetUsers -OutputPath $ManifestPath
+        $manifest = Invoke-M365UserDiscovery -Mode $Mode -SourceUser $SourceUser -TargetUsers $TargetUsers -OutputPath $ManifestPath -IncludeExternalShares:$IncludeExternalShares
 
         Write-Host "`n=== Discovery Summary ===" -ForegroundColor Cyan
         Write-Host "OneDrive Used     : $($manifest.properties.oneDrive.usedGB) GB"
