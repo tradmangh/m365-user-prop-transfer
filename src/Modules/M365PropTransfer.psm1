@@ -4,9 +4,72 @@
 .SYNOPSIS
     Core module for M365 User Property Transfer.
 .DESCRIPTION
-    Provides read-only discovery, transfer manifest generation, and consolidated
-    SharedWithMe owner notification previews for SoloAdmin and CorporateAdmin modes.
+    Provides 3-phase safe M365 user property handover:
+      Phase 1: Read-only discovery & manifest generation (Invoke-M365UserDiscovery)
+      Phase 2: Pre-flight validation & SharedWithMe notice preview (Invoke-M365PreFlightCheck, New-M365SharedWithMeNotice)
+      Phase 3: Idempotent, resumable execution & verification (Invoke-M365PropertyTransfer, Send-M365SharedWithMeNotice, Invoke-M365TransferVerification)
 #>
+
+#region State Helpers
+
+function Get-M365TransferState {
+    param([string]$StatePath)
+
+    if ($StatePath -and (Test-Path $StatePath)) {
+        $raw = Get-Content -Path $StatePath -Raw | ConvertFrom-Json -AsHashtable
+        if (-not $raw.ContainsKey('completedActions')) { $raw['completedActions'] = @{} }
+        if (-not $raw.ContainsKey('history')) { $raw['history'] = @() }
+        return $raw
+    }
+
+    return @{
+        schemaVersion    = '1.0'
+        createdAt        = (Get-Date).ToString('o')
+        updatedAt        = (Get-Date).ToString('o')
+        completedActions = @{}
+        history          = @()
+    }
+}
+
+function Save-M365TransferState {
+    param(
+        [hashtable]$State,
+        [string]$StatePath
+    )
+
+    if (-not $StatePath) { return }
+    $State['updatedAt'] = (Get-Date).ToString('o')
+    $dir = Split-Path -Path $StatePath -Parent
+    if ($dir -and -not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $State | ConvertTo-Json -Depth 10 | Set-Content -Path $StatePath -Encoding UTF8
+}
+
+function Add-M365StateEntry {
+    param(
+        [hashtable]$State,
+        [string]$ActionKey,
+        [ValidateSet('Completed', 'Skipped', 'Failed', 'WhatIf')]
+        [string]$Status,
+        [string]$Details = ''
+    )
+
+    $entry = @{
+        actionKey = $ActionKey
+        status    = $Status
+        details   = $Details
+        timestamp = (Get-Date).ToString('o')
+    }
+    $State['history'] += $entry
+    if ($Status -eq 'Completed') {
+        $State['completedActions'][$ActionKey] = $entry
+    }
+}
+
+#endregion
+
+#region Connection & Discovery (Phase 1)
 
 function Connect-M365TransferSession {
     [CmdletBinding()]
@@ -138,12 +201,19 @@ function Invoke-M365UserDiscovery {
         targetUsers   = @($targets)
         properties    = [PSCustomObject]@{
             oneDrive = [PSCustomObject]@{
-                include          = $true
-                assignTo         = $TargetUsers[0]
-                driveId          = $drive.id
-                webUrl           = $drive.webUrl
-                usedBytes        = $drive.quota.used
-                usedGB           = if ($drive.quota.used) { [math]::Round($drive.quota.used / 1GB, 2) } else { 0 }
+                include   = $true
+                assignTo  = $TargetUsers[0]
+                driveId   = $drive.id
+                webUrl    = $drive.webUrl
+                usedBytes = $drive.quota.used
+                usedGB    = if ($drive.quota.used) { [math]::Round($drive.quota.used / 1GB, 2) } else { 0 }
+            }
+            exchange = [PSCustomObject]@{
+                convertToSharedMailbox = $true
+                grantFullAccessTo      = @($TargetUsers[0])
+                grantSendAsTo          = @($TargetUsers[0])
+                forwardTo              = $TargetUsers[0]
+                transferAliasesTo      = $TargetUsers[0]
             }
             sharedWithMe = @($sharedWithMe)
             ownedGroups  = @($ownedObjects | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.group' } | ForEach-Object {
@@ -175,6 +245,10 @@ function Invoke-M365UserDiscovery {
     return $manifest
 }
 
+#endregion
+
+#region Pre-Flight & Notification Preview (Phase 2)
+
 function New-M365SharedWithMeNotice {
     [CmdletBinding()]
     param(
@@ -187,7 +261,7 @@ function New-M365SharedWithMeNotice {
 
     $items = @($Manifest.properties.sharedWithMe | Where-Object { $_.include -and $_.ownerEmail })
     if ($items.Count -eq 0) {
-        Write-Host "No SharedWithMe items with identifiable owners found." -ForegroundColor Yellow
+        Write-Verbose "No SharedWithMe items with identifiable owners found."
         return @()
     }
 
@@ -223,7 +297,421 @@ Thank you!
         }
     }
 
-    return $notices
+    return @($notices)
 }
 
-Export-ModuleMember -Function Connect-M365TransferSession, Invoke-M365UserDiscovery, New-M365SharedWithMeNotice
+function Invoke-M365PreFlightCheck {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [psobject]$Manifest
+    )
+
+    $issues = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+
+    if (-not $Manifest.sourceUser.userPrincipalName) {
+        $issues.Add("Source user UPN is missing in manifest.")
+    }
+
+    $validTargets = @($Manifest.targetUsers | ForEach-Object { $_.userPrincipalName })
+    if ($validTargets.Count -eq 0) {
+        $issues.Add("No target users defined in manifest.")
+    }
+
+    foreach ($t in $Manifest.targetUsers) {
+        if (-not $t.hasLicenses) {
+            $warnings.Add("Target user '$($t.userPrincipalName)' has no assigned M365 license (OneDrive/Mailbox transfer may fail).")
+        }
+    }
+
+    foreach ($g in @($Manifest.properties.ownedGroups | Where-Object { $_.include })) {
+        if (-not $g.assignTo) {
+            $issues.Add("Owned group '$($g.displayName)' ($($g.id)) is included but has no 'assignTo' target.")
+        }
+        elseif ($validTargets -notcontains $g.assignTo) {
+            $warnings.Add("Owned group '$($g.displayName)' assigns to '$($g.assignTo)' which is not in targetUsers list.")
+        }
+    }
+
+    if ($Manifest.properties.oneDrive.include -and $Manifest.properties.oneDrive.usedGB -gt 50) {
+        $warnings.Add("OneDrive contains $($Manifest.properties.oneDrive.usedGB) GB. Use server-side Site Collection Admin / SharePoint move rather than local download/re-upload.")
+    }
+
+    $notices = New-M365SharedWithMeNotice -Manifest $Manifest -Channel Email
+    return [PSCustomObject]@{
+        Passed            = ($issues.Count -eq 0)
+        IssueCount        = $issues.Count
+        WarningCount      = $warnings.Count
+        Issues            = @($issues)
+        Warnings          = @($warnings)
+        PlannedNotices    = $notices.Count
+        IncludedGroups    = (@($Manifest.properties.ownedGroups | Where-Object { $_.include })).Count
+        IncludedMembers   = (@($Manifest.properties.memberGroups | Where-Object { $_.include })).Count
+    }
+}
+
+#endregion
+
+#region Execution & Verification (Phase 3)
+
+function Send-M365SharedWithMeNotice {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [psobject]$Manifest,
+
+        [ValidateSet('Email', 'Teams')]
+        [string]$Channel = 'Email',
+
+        [string]$StatePath = ".\output\transfer-state.json",
+
+        [switch]$Force
+    )
+
+    $state = Get-M365TransferState -StatePath $StatePath
+    $notices = New-M365SharedWithMeNotice -Manifest $Manifest -Channel $Channel
+    $sentCount = 0
+    $skippedCount = 0
+
+    foreach ($n in $notices) {
+        $actionKey = "sharedWithMeNotice:$($Channel.ToLower()):$($n.Recipient.ToLower())"
+        if (-not $Force -and $state.completedActions.ContainsKey($actionKey)) {
+            Write-Host "[SKIP] Notice already sent to $($n.Recipient) via $Channel" -ForegroundColor DarkGray
+            $skippedCount++
+            continue
+        }
+
+        if ($PSCmdlet.ShouldProcess($n.Recipient, "Send $Channel SharedWithMe notice ($($n.ItemCount) items)")) {
+            $ctx = Get-MgContext
+            if (-not $ctx) {
+                throw "Not connected to Microsoft Graph. Connect before sending live notifications."
+            }
+
+            try {
+                if ($Channel -eq 'Email') {
+                    $payload = @{
+                        message = @{
+                            subject      = $n.Subject
+                            body         = @{ contentType = 'Text'; content = $n.Body }
+                            toRecipients = @(@{ emailAddress = @{ address = $n.Recipient } })
+                        }
+                        saveToSentItems = $true
+                    }
+                    Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/me/sendMail" -Body ($payload | ConvertTo-Json -Depth 6) -ContentType "application/json"
+                }
+                elseif ($Channel -eq 'Teams') {
+                    $me = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/me?`$select=id"
+                    $recipient = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$($n.Recipient)?`$select=id"
+                    $chatBody = @{
+                        chatType = 'oneOnOne'
+                        members  = @(
+                            @{
+                                '@odata.type'     = '#microsoft.graph.aadUserConversationMember'
+                                roles             = @('owner')
+                                'user@odata.bind' = "https://graph.microsoft.com/v1.0/users('$($me.id)')"
+                            },
+                            @{
+                                '@odata.type'     = '#microsoft.graph.aadUserConversationMember'
+                                roles             = @('owner')
+                                'user@odata.bind' = "https://graph.microsoft.com/v1.0/users('$($recipient.id)')"
+                            }
+                        )
+                    }
+                    $chat = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/chats" -Body ($chatBody | ConvertTo-Json -Depth 6) -ContentType "application/json"
+                    $msgBody = @{ body = @{ content = $n.Body } }
+                    Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/chats/$($chat.id)/messages" -Body ($msgBody | ConvertTo-Json -Depth 4) -ContentType "application/json" | Out-Null
+                }
+
+                Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Sent $($n.ItemCount) item notice via $Channel"
+                Save-M365TransferState -State $state -StatePath $StatePath
+                Write-Host "[SENT] $Channel notice to $($n.Recipient) ($($n.ItemCount) item(s))" -ForegroundColor Green
+                $sentCount++
+            }
+            catch {
+                Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Failed' -Details $_.Exception.Message
+                Save-M365TransferState -State $state -StatePath $StatePath
+                Write-Warning "[FAIL] Could not send $Channel notice to $($n.Recipient): $($_.Exception.Message)"
+            }
+        }
+        else {
+            Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'WhatIf' -Details "Would send $($n.ItemCount) item notice via $Channel"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Channel = $Channel
+        Total   = $notices.Count
+        Sent    = $sentCount
+        Skipped = $skippedCount
+    }
+}
+
+function Invoke-M365PropertyTransfer {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [psobject]$Manifest,
+
+        [string]$StatePath = ".\output\transfer-state.json",
+
+        [ValidateSet('Email', 'Teams')]
+        [string]$NotifyChannel = 'Email',
+
+        [switch]$SendNotifications,
+        [switch]$RemoveSourceOwner,
+        [switch]$IncludeExchange
+    )
+
+    $preflight = Invoke-M365PreFlightCheck -Manifest $Manifest
+    if (-not $preflight.Passed) {
+        throw "Pre-flight check failed with $($preflight.IssueCount) issue(s): $($preflight.Issues -join '; ')"
+    }
+
+    $state = Get-M365TransferState -StatePath $StatePath
+    $targetIdByUpn = @{}
+    foreach ($t in $Manifest.targetUsers) {
+        $targetIdByUpn[$t.userPrincipalName.ToLower()] = $t.id
+    }
+
+    # 1. Group & Team Ownership Handover
+    foreach ($grp in @($Manifest.properties.ownedGroups | Where-Object { $_.include })) {
+        $targetUpn = $grp.assignTo
+        $actionKey = "groupOwner:$($grp.id):$($targetUpn.ToLower())"
+
+        if ($state.completedActions.ContainsKey($actionKey)) {
+            Write-Host "[SKIP] Group owner already assigned: $($grp.displayName) -> $targetUpn" -ForegroundColor DarkGray
+            continue
+        }
+
+        if ($PSCmdlet.ShouldProcess("$($grp.displayName) ($($grp.id))", "Add $targetUpn as Group Owner")) {
+            $targetId = $targetIdByUpn[$targetUpn.ToLower()]
+            if (-not $targetId) {
+                $resolved = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$targetUpn`?`$select=id"
+                $targetId = $resolved.id
+            }
+
+            try {
+                $refBody = @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$targetId" } | ConvertTo-Json
+                Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$($grp.id)/owners/`$ref" -Body $refBody -ContentType "application/json"
+                if ($RemoveSourceOwner -and $Manifest.sourceUser.id) {
+                    Invoke-MgGraphRequest -Method DELETE -Uri "https://graph.microsoft.com/v1.0/groups/$($grp.id)/owners/$($Manifest.sourceUser.id)/`$ref"
+                }
+                Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Assigned $targetUpn as owner of $($grp.displayName)"
+                Save-M365TransferState -State $state -StatePath $StatePath
+                Write-Host "[OK] Group owner assigned: $($grp.displayName) -> $targetUpn" -ForegroundColor Green
+            }
+            catch {
+                if ($_.Exception.Message -match 'already exist') {
+                    Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Already an owner"
+                    Save-M365TransferState -State $state -StatePath $StatePath
+                    Write-Host "[OK] Already owner: $($grp.displayName) -> $targetUpn" -ForegroundColor Green
+                }
+                else {
+                    Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Failed' -Details $_.Exception.Message
+                    Save-M365TransferState -State $state -StatePath $StatePath
+                    Write-Warning "[FAIL] Group owner $($grp.displayName): $($_.Exception.Message)"
+                }
+            }
+        }
+    }
+
+    # 2. Group Membership Carry-Over
+    foreach ($grp in @($Manifest.properties.memberGroups | Where-Object { $_.include })) {
+        $targetUpn = $grp.assignTo
+        $actionKey = "groupMember:$($grp.id):$($targetUpn.ToLower())"
+
+        if ($state.completedActions.ContainsKey($actionKey)) {
+            Write-Host "[SKIP] Group member already added: $($grp.displayName) -> $targetUpn" -ForegroundColor DarkGray
+            continue
+        }
+
+        if ($PSCmdlet.ShouldProcess("$($grp.displayName) ($($grp.id))", "Add $targetUpn as Group Member")) {
+            $targetId = $targetIdByUpn[$targetUpn.ToLower()]
+            try {
+                $refBody = @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$targetId" } | ConvertTo-Json
+                Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$($grp.id)/members/`$ref" -Body $refBody -ContentType "application/json"
+                Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Added $targetUpn to $($grp.displayName)"
+                Save-M365TransferState -State $state -StatePath $StatePath
+                Write-Host "[OK] Group member added: $($grp.displayName) -> $targetUpn" -ForegroundColor Green
+            }
+            catch {
+                if ($_.Exception.Message -match 'already exist') {
+                    Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Already a member"
+                    Save-M365TransferState -State $state -StatePath $StatePath
+                }
+                else {
+                    Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Failed' -Details $_.Exception.Message
+                    Save-M365TransferState -State $state -StatePath $StatePath
+                    Write-Warning "[FAIL] Group member $($grp.displayName): $($_.Exception.Message)"
+                }
+            }
+        }
+    }
+
+    # 3. Exchange Online (Shared Mailbox Conversion & Delegation)
+    if ($IncludeExchange -and $Manifest.properties.exchange) {
+        $ex = $Manifest.properties.exchange
+        $srcUpn = $Manifest.sourceUser.userPrincipalName
+
+        if ($ex.convertToSharedMailbox) {
+            $actionKey = "exchangeSharedMailbox:$($srcUpn.ToLower())"
+            if (-not $state.completedActions.ContainsKey($actionKey)) {
+                if ($PSCmdlet.ShouldProcess($srcUpn, "Convert mailbox to Shared Mailbox")) {
+                    try {
+                        Set-Mailbox -Identity $srcUpn -Type Shared -ErrorAction Stop
+                        Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Converted $srcUpn to Shared Mailbox"
+                        Save-M365TransferState -State $state -StatePath $StatePath
+                        Write-Host "[OK] Converted $srcUpn to Shared Mailbox" -ForegroundColor Green
+                    }
+                    catch {
+                        Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Failed' -Details $_.Exception.Message
+                        Save-M365TransferState -State $state -StatePath $StatePath
+                        Write-Warning "[FAIL] Convert Shared Mailbox: $($_.Exception.Message)"
+                    }
+                }
+            }
+        }
+
+        foreach ($delegate in @($ex.grantFullAccessTo)) {
+            $actionKey = "exchangeFullAccess:$($srcUpn.ToLower()):$($delegate.ToLower())"
+            if (-not $state.completedActions.ContainsKey($actionKey)) {
+                if ($PSCmdlet.ShouldProcess($srcUpn, "Grant FullAccess to $delegate")) {
+                    try {
+                        Add-MailboxPermission -Identity $srcUpn -User $delegate -AccessRights FullAccess -AutoMapping $true -ErrorAction Stop | Out-Null
+                        Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Granted FullAccess to $delegate"
+                        Save-M365TransferState -State $state -StatePath $StatePath
+                        Write-Host "[OK] Granted FullAccess on $srcUpn -> $delegate" -ForegroundColor Green
+                    }
+                    catch {
+                        Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Failed' -Details $_.Exception.Message
+                        Save-M365TransferState -State $state -StatePath $StatePath
+                        Write-Warning "[FAIL] FullAccess $delegate : $($_.Exception.Message)"
+                    }
+                }
+            }
+        }
+    }
+
+    # 4. SharedWithMe Owner Notifications (strict opt-in guardrail)
+    if ($SendNotifications) {
+        Send-M365SharedWithMeNotice -Manifest $Manifest -Channel $NotifyChannel -StatePath $StatePath -WhatIf:$WhatIfPreference | Out-Null
+    }
+    else {
+        Write-Host "[INFO] Skipping live SharedWithMe notifications (pass -SendNotifications to send)." -ForegroundColor Yellow
+    }
+
+    return $state
+}
+
+function Invoke-M365TransferVerification {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [psobject]$Manifest,
+
+        [string]$StatePath = ".\output\transfer-state.json",
+        [string]$ReportPath = ".\output\verification-report.json"
+    )
+
+    $state = Get-M365TransferState -StatePath $StatePath
+    $checks = [System.Collections.Generic.List[psobject]]::new()
+
+    # Check 1: Owned Groups
+    $includedOwned = @($Manifest.properties.ownedGroups | Where-Object { $_.include })
+    $missingOwned = @($includedOwned | Where-Object {
+        -not $state.completedActions.ContainsKey("groupOwner:$($_.id):$($_.assignTo.ToLower())")
+    })
+    $checks.Add([PSCustomObject]@{
+        Category = 'OwnedGroups'
+        Status   = if ($missingOwned.Count -eq 0) { 'PASS' } else { 'BLOCKED' }
+        Details  = "$($includedOwned.Count - $missingOwned.Count)/$($includedOwned.Count) owned group(s) reassigned"
+    })
+
+    # Check 2: Member Groups
+    $includedMember = @($Manifest.properties.memberGroups | Where-Object { $_.include })
+    $missingMember = @($includedMember | Where-Object {
+        -not $state.completedActions.ContainsKey("groupMember:$($_.id):$($_.assignTo.ToLower())")
+    })
+    $checks.Add([PSCustomObject]@{
+        Category = 'MemberGroups'
+        Status   = if ($missingMember.Count -eq 0) { 'PASS' } else { 'BLOCKED' }
+        Details  = "$($includedMember.Count - $missingMember.Count)/$($includedMember.Count) group membership(s) carried over"
+    })
+
+    # Check 3: OneDrive Data Accountability
+    $od = $Manifest.properties.oneDrive
+    if ($od.include -and $od.usedGB -gt 0) {
+        $odDone = $state.completedActions.ContainsKey("oneDriveTransferred:$($Manifest.sourceUser.userPrincipalName.ToLower())")
+        $checks.Add([PSCustomObject]@{
+            Category = 'OneDrive'
+            Status   = if ($odDone) { 'PASS' } else { 'BLOCKED' }
+            Details  = if ($odDone) { "OneDrive ($($od.usedGB) GB) marked transferred" } else { "OneDrive has $($od.usedGB) GB not yet marked transferred (grant Site Collection Admin & copy server-side before license strip)" }
+        })
+    }
+    else {
+        $checks.Add([PSCustomObject]@{
+            Category = 'OneDrive'
+            Status   = 'PASS'
+            Details  = 'No OneDrive data selected for transfer'
+        })
+    }
+
+    # Check 4: SharedWithMe Owner Outreach
+    $notices = New-M365SharedWithMeNotice -Manifest $Manifest -Channel Email
+    $sentNotices = @($notices | Where-Object {
+        $state.completedActions.ContainsKey("sharedWithMeNotice:email:$($_.Recipient.ToLower())") -or
+        $state.completedActions.ContainsKey("sharedWithMeNotice:teams:$($_.Recipient.ToLower())")
+    })
+    $checks.Add([PSCustomObject]@{
+        Category = 'SharedWithMeNotices'
+        Status   = if ($notices.Count -eq 0 -or $sentNotices.Count -eq $notices.Count) { 'PASS' } else { 'WARN' }
+        Details  = "$($sentNotices.Count)/$($notices.Count) file owner(s) notified"
+    })
+
+    # Check 5: Exchange Shared Mailbox
+    if ($Manifest.properties.exchange -and $Manifest.properties.exchange.convertToSharedMailbox) {
+        $mbxDone = $state.completedActions.ContainsKey("exchangeSharedMailbox:$($Manifest.sourceUser.userPrincipalName.ToLower())")
+        $checks.Add([PSCustomObject]@{
+            Category = 'ExchangeMailbox'
+            Status   = if ($mbxDone) { 'PASS' } else { 'BLOCKED' }
+            Details  = if ($mbxDone) { 'Converted to Shared Mailbox' } else { 'Mailbox not yet converted to Shared Mailbox' }
+        })
+    }
+
+    $blockedCount = (@($checks | Where-Object { $_.Status -eq 'BLOCKED' })).Count
+    $warnCount = (@($checks | Where-Object { $_.Status -eq 'WARN' })).Count
+    $verdict = if ($blockedCount -eq 0) { 'SAFE_TO_DEACTIVATE' } else { 'BLOCKED_PENDING_ITEMS' }
+
+    $report = [PSCustomObject]@{
+        schemaVersion = '1.0'
+        verifiedAt    = (Get-Date).ToString('o')
+        sourceUser    = $Manifest.sourceUser.userPrincipalName
+        verdict       = $verdict
+        blockedCount  = $blockedCount
+        warningCount  = $warnCount
+        checks        = @($checks)
+    }
+
+    if ($ReportPath) {
+        $dir = Split-Path -Path $ReportPath -Parent
+        if ($dir -and -not (Test-Path $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $report | ConvertTo-Json -Depth 10 | Set-Content -Path $ReportPath -Encoding UTF8
+    }
+
+    return $report
+}
+
+#endregion
+
+Export-ModuleMember -Function @(
+    'Connect-M365TransferSession',
+    'Invoke-M365UserDiscovery',
+    'New-M365SharedWithMeNotice',
+    'Invoke-M365PreFlightCheck',
+    'Send-M365SharedWithMeNotice',
+    'Invoke-M365PropertyTransfer',
+    'Invoke-M365TransferVerification'
+)

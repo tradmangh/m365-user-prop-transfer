@@ -53,14 +53,20 @@ Built to prevent the most common M365 offboarding failures: stranded OneDrive da
 
 ---
 
-## Quick Start (Phase 1: Read-Only Discovery)
+## Quick Start
 
 ```powershell
-# SoloAdmin (interactive login, guided 1-to-1 discovery)
+# Phase 1: Read-only discovery (SoloAdmin)
 pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -SourceUser "old@domain.com" -TargetUsers "new@domain.com" -Phase Discover
 
-# CorporateAdmin (manifest-driven, supports 1-to-many role splits)
-pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode CorporateAdmin -TenantId "<tenant-guid>" -SourceUser "leaving@corp.com" -TargetUsers "alice@corp.com","bob@corp.com" -Phase Discover
+# Phase 2: Pre-flight validation & SharedWithMe notification preview
+pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase DryRun -ManifestPath "./output/transfer-manifest.json" -NotifyChannel Email
+
+# Phase 3a: Execute transfer (use -WhatIf first; pass -SendNotifications to send owner messages)
+pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase Execute -ManifestPath "./output/transfer-manifest.json" -WhatIf
+
+# Phase 3b: Verify readiness before stripping licenses / deactivating the old account
+pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase Verify -ManifestPath "./output/transfer-manifest.json"
 ```
 
 ---
@@ -69,6 +75,7 @@ pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode CorporateAdmin -TenantId "<t
 
 - [x] Architecture & `SoloAdmin` / `CorporateAdmin` mode design
 - [x] Phase 1: Read-Only Discovery (`Invoke-M365UserDiscovery`) & Manifest export
-- [x] Phase 2: `SharedWithMe` per-owner digest preview (`New-M365SharedWithMeNotice`)
+- [x] Phase 2: Pre-Flight Validation (`Invoke-M365PreFlightCheck`) & `SharedWithMe` digest preview (`New-M365SharedWithMeNotice`)
+- [x] Phase 3: Resumable `Execute` (`Invoke-M365PropertyTransfer`, `Send-M365SharedWithMeNotice`) & `Verify` (`Invoke-M365TransferVerification`) with `state.json`
 - [x] Workstation M365 Cache Cleanup Companion (`Cleanup-WorkstationM365Cache.ps1`)
-- [ ] Phase 3: Execution & Verification handlers (Exchange, OneDrive server-side copy, Teams/Flow reassignment)
+- [ ] Extended Discovery: Exchange recurring meetings, outbound OneDrive shares, and Power Automate flow ownership

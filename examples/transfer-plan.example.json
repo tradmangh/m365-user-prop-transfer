@@ -34,6 +34,17 @@
       "assignTo": "substitute.one@example.com",
       "usedGB": 14.2
     },
+    "exchange": {
+      "convertToSharedMailbox": true,
+      "grantFullAccessTo": [
+        "substitute.one@example.com"
+      ],
+      "grantSendAsTo": [
+        "substitute.one@example.com"
+      ],
+      "forwardTo": "substitute.one@example.com",
+      "transferAliasesTo": "substitute.one@example.com"
+    },
     "sharedWithMe": [
       {
         "itemId": "ITEM123",
@@ -52,6 +63,7 @@
         "include": true,
         "assignTo": "substitute.one@example.com"
       }
-    ]
+    ],
+    "memberGroups": []
   }
 }
