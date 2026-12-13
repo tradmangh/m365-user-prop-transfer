@@ -81,6 +81,7 @@ function Connect-M365TransferSession {
         [string]$TenantId,
         [string]$ClientId,
         [string]$CertificateThumbprint,
+        [switch]$UseDeviceCode,
         [switch]$IncludeExchange
     )
 
@@ -99,13 +100,14 @@ function Connect-M365TransferSession {
     }
 
     if ($Mode -eq 'CorporateAdmin' -and $ClientId -and $CertificateThumbprint -and $TenantId) {
-        Write-Verbose "Connecting via App-Only certificate auth (CorporateAdmin)..."
+        Write-Host "Connecting via App-Only certificate auth (CorporateAdmin)..." -ForegroundColor Cyan
         Connect-MgGraph -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -NoWelcome
     }
     else {
         $connectParams = @{ Scopes = $scopes; NoWelcome = $true }
         if ($TenantId) { $connectParams['TenantId'] = $TenantId }
-        Write-Verbose "Connecting via interactive delegated auth ($Mode)..."
+        if ($UseDeviceCode) { $connectParams['UseDeviceCode'] = $true }
+        Write-Host "Connecting to Microsoft Graph ($Mode)..." -ForegroundColor Cyan
         Connect-MgGraph @connectParams
     }
 
@@ -117,8 +119,6 @@ function Connect-M365TransferSession {
             Connect-ExchangeOnline -ShowBanner:$false
         }
     }
-
-    return (Get-MgContext)
 }
 
 function Invoke-M365UserDiscovery {

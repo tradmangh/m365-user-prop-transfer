@@ -36,6 +36,7 @@ param(
     [ValidateSet('Email', 'Teams')]
     [string]$NotifyChannel = 'Email',
 
+    [switch]$UseDeviceCode,
     [switch]$SendNotifications,
     [switch]$RemoveSourceOwner,
     [switch]$IncludeExchange
@@ -50,7 +51,7 @@ switch ($Phase) {
         if (-not $SourceUser -or -not $TargetUsers) {
             throw "-SourceUser and -TargetUsers are required for -Phase Discover."
         }
-        Connect-M365TransferSession -Mode $Mode -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -IncludeExchange:$IncludeExchange | Out-Null
+        Connect-M365TransferSession -Mode $Mode -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -UseDeviceCode:$UseDeviceCode -IncludeExchange:$IncludeExchange
         $manifest = Invoke-M365UserDiscovery -Mode $Mode -SourceUser $SourceUser -TargetUsers $TargetUsers -OutputPath $ManifestPath
 
         Write-Host "`n=== Discovery Summary ===" -ForegroundColor Cyan
@@ -92,7 +93,7 @@ switch ($Phase) {
         $manifest = Get-Content -Path $ManifestPath -Raw | ConvertFrom-Json
 
         if (-not $WhatIfPreference) {
-            Connect-M365TransferSession -Mode $Mode -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -IncludeExchange:$IncludeExchange | Out-Null
+            Connect-M365TransferSession -Mode $Mode -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -UseDeviceCode:$UseDeviceCode -IncludeExchange:$IncludeExchange
         }
 
         Write-Host "`n=== Phase 3: Executing Property Transfer ($Mode) ===" -ForegroundColor Cyan
