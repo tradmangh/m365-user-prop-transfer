@@ -1,0 +1,11 @@
+# Output & sensitive runtime artifacts
+output/
+logs/
+*.manifest.json
+*.state.json
+transfer-plan.json
+.env
+*.pfx
+*.cer
+*.key
+*.pem

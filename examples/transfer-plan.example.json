@@ -1,0 +1,57 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-12-13T15:30:00+01:00",
+  "mode": "CorporateAdmin",
+  "tenantId": "00000000-0000-0000-0000-000000000000",
+  "sourceUser": {
+    "id": "11111111-1111-1111-1111-111111111111",
+    "userPrincipalName": "leaving.user@example.com",
+    "displayName": "Leaving User",
+    "accountEnabled": true,
+    "licenseCount": 1,
+    "proxyAddresses": [
+      "SMTP:leaving.user@example.com",
+      "smtp:sales@example.com"
+    ]
+  },
+  "targetUsers": [
+    {
+      "id": "22222222-2222-2222-2222-222222222222",
+      "userPrincipalName": "substitute.one@example.com",
+      "displayName": "Substitute One",
+      "hasLicenses": true
+    },
+    {
+      "id": "33333333-3333-3333-3333-333333333333",
+      "userPrincipalName": "substitute.two@example.com",
+      "displayName": "Substitute Two",
+      "hasLicenses": true
+    }
+  ],
+  "properties": {
+    "oneDrive": {
+      "include": true,
+      "assignTo": "substitute.one@example.com",
+      "usedGB": 14.2
+    },
+    "sharedWithMe": [
+      {
+        "itemId": "ITEM123",
+        "name": "Q4 Budget.xlsx",
+        "webUrl": "https://example.sharepoint.com/:x:/s/finance/ITEM123",
+        "ownerEmail": "alice@example.com",
+        "ownerName": "Alice",
+        "include": true,
+        "assignTo": "substitute.two@example.com"
+      }
+    ],
+    "ownedGroups": [
+      {
+        "id": "44444444-4444-4444-4444-444444444444",
+        "displayName": "Project Alpha",
+        "include": true,
+        "assignTo": "substitute.one@example.com"
+      }
+    ]
+  }
+}
