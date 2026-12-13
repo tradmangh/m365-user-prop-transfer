@@ -82,6 +82,7 @@ function Connect-M365TransferSession {
         [string]$ClientId,
         [string]$CertificateThumbprint,
         [switch]$UseDeviceCode,
+        [switch]$ForceReauth,
         [switch]$IncludeExchange
     )
 
@@ -107,6 +108,7 @@ function Connect-M365TransferSession {
         $connectParams = @{ Scopes = $scopes; NoWelcome = $true }
         if ($TenantId) { $connectParams['TenantId'] = $TenantId }
         if ($UseDeviceCode) { $connectParams['UseDeviceCode'] = $true }
+        if ($ForceReauth) { $connectParams['ContextScope'] = 'Process' }
         Write-Host "Connecting to Microsoft Graph ($Mode)..." -ForegroundColor Cyan
         Connect-MgGraph @connectParams
     }
@@ -163,9 +165,27 @@ function Invoke-M365UserDiscovery {
     Write-Host "[4/5] Discovering OneDrive & SharedWithMe items..." -ForegroundColor Cyan
     $drive = $null
     $sharedWithMe = @()
+    $isSelf = ($ctx.Account -and ($ctx.Account -ieq $src.userPrincipalName))
+
     try {
-        $drive = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$($src.id)/drive"
-        $sharedRaw = (Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$($src.id)/drive/sharedWithMe").value
+        $driveUri = if ($isSelf) {
+            "https://graph.microsoft.com/v1.0/me/drive?`$select=id,webUrl,quota"
+        } else {
+            "https://graph.microsoft.com/v1.0/users/$($src.id)/drive?`$select=id,webUrl,quota"
+        }
+        $drive = Invoke-MgGraphRequest -Method GET -Uri $driveUri
+    }
+    catch {
+        Write-Warning "Could not query OneDrive metadata for $SourceUser : $($_.Exception.Message)"
+    }
+
+    try {
+        $sharedUri = if ($isSelf) {
+            "https://graph.microsoft.com/v1.0/me/drive/sharedWithMe"
+        } else {
+            "https://graph.microsoft.com/v1.0/users/$($src.id)/drive/sharedWithMe"
+        }
+        $sharedRaw = (Invoke-MgGraphRequest -Method GET -Uri $sharedUri).value
         $sharedWithMe = $sharedRaw | ForEach-Object {
             $ownerEmail = $_.remoteItem.shared.owner.user.email
             if (-not $ownerEmail) { $ownerEmail = $_.remoteItem.createdBy.user.email }
@@ -181,7 +201,12 @@ function Invoke-M365UserDiscovery {
         }
     }
     catch {
-        Write-Warning "Could not query OneDrive for $SourceUser : $($_.Exception.Message)"
+        if ($_.Exception.Message -match 'Forbidden') {
+            Write-Warning "SharedWithMe returned 403 Forbidden (signed in as '$($ctx.Account)'). Microsoft Graph requires signing in as '$SourceUser' (re-run with -UseDeviceCode -ForceReauth) or CorporateAdmin App-Only auth."
+        }
+        else {
+            Write-Warning "Could not query SharedWithMe for $SourceUser : $($_.Exception.Message)"
+        }
     }
 
     Write-Host "[5/5] Building Transfer Manifest..." -ForegroundColor Cyan
