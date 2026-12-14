@@ -500,6 +500,103 @@ function Send-M365SharedWithMeNotice {
     }
 }
 
+function Grant-M365OneDriveOwnership {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [psobject]$Manifest,
+
+        [string]$StatePath = ".\output\transfer-state.json"
+    )
+
+    $od = $Manifest.properties.oneDrive
+    if (-not $od -or -not $od.include) {
+        Write-Host "[SKIP] OneDrive is not selected for transfer." -ForegroundColor DarkGray
+        return
+    }
+
+    $srcUpn = $Manifest.sourceUser.userPrincipalName
+    $targetUpn = $od.assignTo
+    $actionKey = "oneDriveAdminGranted:$($srcUpn.ToLower()):$($targetUpn.ToLower())"
+    $state = Get-M365TransferState -StatePath $StatePath
+
+    if ($state.completedActions.ContainsKey($actionKey)) {
+        Write-Host "[SKIP] OneDrive Site Collection Admin already granted: $srcUpn -> $targetUpn" -ForegroundColor DarkGray
+        return $state
+    }
+
+    $siteUrl = if ($od.webUrl) { $od.webUrl -replace '/Documents/?$', '' } else { '' }
+    $adminUrl = if ($siteUrl -match '^https://([^-]+)-my\.sharepoint\.com') { "https://$($Matches[1])-admin.sharepoint.com" } else { '' }
+
+    if ($PSCmdlet.ShouldProcess($siteUrl, "Grant Site Collection Admin on $srcUpn OneDrive ($($od.usedGB) GB) to $targetUpn")) {
+        $granted = $false
+        if ($siteUrl -and (Get-Command Set-SPOUser -ErrorAction SilentlyContinue)) {
+            try {
+                if ($adminUrl) { Connect-SPOService -Url $adminUrl -ErrorAction SilentlyContinue }
+                Set-SPOUser -Site $siteUrl -LoginName $targetUpn -IsSiteCollectionAdmin $true -ErrorAction Stop | Out-Null
+                $granted = $true
+            }
+            catch {
+                Write-Warning "Set-SPOUser failed: $($_.Exception.Message)"
+            }
+        }
+        elseif ($siteUrl -and (Get-Command Set-PnPTenantSite -ErrorAction SilentlyContinue)) {
+            try {
+                Set-PnPTenantSite -Identity $siteUrl -Owners $targetUpn -ErrorAction Stop | Out-Null
+                $granted = $true
+            }
+            catch {
+                Write-Warning "Set-PnPTenantSite failed: $($_.Exception.Message)"
+            }
+        }
+
+        if ($granted) {
+            Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "Granted Site Collection Admin on $siteUrl to $targetUpn"
+            Save-M365TransferState -State $state -StatePath $StatePath
+            Write-Host "[OK] Granted Site Collection Admin on $siteUrl -> $targetUpn" -ForegroundColor Green
+            Write-Host "     Next: Open $siteUrl as $targetUpn and use 'Move to' / 'Copy to' in OneDrive Web (server-side, no local download), then run -Phase ConfirmOneDrive." -ForegroundColor Cyan
+        }
+        else {
+            Write-Warning "SharePoint Admin PowerShell module (Microsoft.Online.SharePoint.PowerShell or PnP.PowerShell) is not connected."
+            Write-Host "  Manual 1-click option:" -ForegroundColor Yellow
+            Write-Host "    M365 Admin Center -> Users -> Active users -> $srcUpn -> OneDrive -> 'Create link to files'"
+            if ($siteUrl) {
+                Write-Host "  Or grant via SharePoint Online Management Shell:" -ForegroundColor Yellow
+                Write-Host "    Connect-SPOService -Url $adminUrl; Set-SPOUser -Site '$siteUrl' -LoginName '$targetUpn' -IsSiteCollectionAdmin `$true"
+            }
+            Write-Host "  Once files are moved/copied server-side, run -Phase ConfirmOneDrive to unlock Verify." -ForegroundColor Cyan
+        }
+    }
+
+    return $state
+}
+
+function Confirm-M365OneDriveTransfer {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [psobject]$Manifest,
+
+        [string]$StatePath = ".\output\transfer-state.json",
+        [string]$Note = "Confirmed server-side OneDrive transfer completed",
+        [switch]$Force
+    )
+
+    $srcUpn = $Manifest.sourceUser.userPrincipalName
+    $targetUpn = $Manifest.properties.oneDrive.assignTo
+    $usedGB = $Manifest.properties.oneDrive.usedGB
+    $state = Get-M365TransferState -StatePath $StatePath
+    $actionKey = "oneDriveTransferred:$($srcUpn.ToLower())"
+
+    if ($PSCmdlet.ShouldProcess("$srcUpn ($usedGB GB)", "Mark OneDrive transfer to $targetUpn as completed in state.json")) {
+        Add-M365StateEntry -State $state -ActionKey $actionKey -Status 'Completed' -Details "$Note (target: $targetUpn, size: $usedGB GB)"
+        Save-M365TransferState -State $state -StatePath $StatePath
+        Write-Host "[OK] Marked OneDrive ($usedGB GB) transferred from $srcUpn -> $targetUpn" -ForegroundColor Green
+    }
+
+    return $state
+}
+
 function Invoke-M365PropertyTransfer {
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -513,7 +610,8 @@ function Invoke-M365PropertyTransfer {
 
         [switch]$SendNotifications,
         [switch]$RemoveSourceOwner,
-        [switch]$IncludeExchange
+        [switch]$IncludeExchange,
+        [switch]$IncludeOneDrive
     )
 
     $preflight = Invoke-M365PreFlightCheck -Manifest $Manifest
@@ -646,7 +744,12 @@ function Invoke-M365PropertyTransfer {
         }
     }
 
-    # 4. SharedWithMe Owner Notifications (strict opt-in guardrail)
+    # 4. OneDrive Site Collection Admin Grant (server-side ownership)
+    if ($IncludeOneDrive -and $Manifest.properties.oneDrive -and $Manifest.properties.oneDrive.include) {
+        Grant-M365OneDriveOwnership -Manifest $Manifest -StatePath $StatePath -WhatIf:$WhatIfPreference | Out-Null
+    }
+
+    # 5. SharedWithMe Owner Notifications (strict opt-in guardrail)
     if ($SendNotifications) {
         Send-M365SharedWithMeNotice -Manifest $Manifest -Channel $NotifyChannel -StatePath $StatePath -WhatIf:$WhatIfPreference | Out-Null
     }
@@ -695,11 +798,23 @@ function Invoke-M365TransferVerification {
     # Check 3: OneDrive Data Accountability
     $od = $Manifest.properties.oneDrive
     if ($od.include -and $od.usedGB -gt 0) {
-        $odDone = $state.completedActions.ContainsKey("oneDriveTransferred:$($Manifest.sourceUser.userPrincipalName.ToLower())")
+        $srcLower = $Manifest.sourceUser.userPrincipalName.ToLower()
+        $tgtLower = if ($od.assignTo) { $od.assignTo.ToLower() } else { '' }
+        $odDone = $state.completedActions.ContainsKey("oneDriveTransferred:$srcLower")
+        $odAdmin = $state.completedActions.ContainsKey("oneDriveAdminGranted:$srcLower`:$tgtLower")
+        $odDetail = if ($odDone) {
+            "OneDrive ($($od.usedGB) GB) confirmed transferred to $($od.assignTo)"
+        }
+        elseif ($odAdmin) {
+            "Site Collection Admin granted to $($od.assignTo); complete server-side Move/Copy of $($od.usedGB) GB then run -Phase ConfirmOneDrive"
+        }
+        else {
+            "OneDrive has $($od.usedGB) GB not yet transferred (run -Phase Execute -IncludeOneDrive to grant Site Collection Admin, move server-side, then -Phase ConfirmOneDrive)"
+        }
         $checks.Add([PSCustomObject]@{
             Category = 'OneDrive'
             Status   = if ($odDone) { 'PASS' } else { 'BLOCKED' }
-            Details  = if ($odDone) { "OneDrive ($($od.usedGB) GB) marked transferred" } else { "OneDrive has $($od.usedGB) GB not yet marked transferred (grant Site Collection Admin & copy server-side before license strip)" }
+            Details  = $odDetail
         })
     }
     else {
@@ -765,6 +880,8 @@ Export-ModuleMember -Function @(
     'New-M365SharedWithMeNotice',
     'Invoke-M365PreFlightCheck',
     'Send-M365SharedWithMeNotice',
+    'Grant-M365OneDriveOwnership',
+    'Confirm-M365OneDriveTransfer',
     'Invoke-M365PropertyTransfer',
     'Invoke-M365TransferVerification'
 )

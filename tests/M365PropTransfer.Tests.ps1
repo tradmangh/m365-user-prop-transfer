@@ -14,6 +14,8 @@ Describe 'M365PropTransfer Module' {
         $cmds | Should -Contain 'New-M365SharedWithMeNotice'
         $cmds | Should -Contain 'Invoke-M365PreFlightCheck'
         $cmds | Should -Contain 'Send-M365SharedWithMeNotice'
+        $cmds | Should -Contain 'Grant-M365OneDriveOwnership'
+        $cmds | Should -Contain 'Confirm-M365OneDriveTransfer'
         $cmds | Should -Contain 'Invoke-M365PropertyTransfer'
         $cmds | Should -Contain 'Invoke-M365TransferVerification'
     }

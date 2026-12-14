@@ -62,10 +62,13 @@ pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -SourceUser "old@d
 # Phase 2: Pre-flight validation & SharedWithMe notification preview
 pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase DryRun -ManifestPath "./output/transfer-manifest.json" -NotifyChannel Email
 
-# Phase 3a: Execute transfer (use -WhatIf first; pass -SendNotifications to send owner messages)
-pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase Execute -ManifestPath "./output/transfer-manifest.json" -WhatIf
+# Phase 3a: Execute transfer (use -WhatIf first; add -IncludeOneDrive / -IncludeExchange / -SendNotifications)
+pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase Execute -ManifestPath "./output/transfer-manifest.json" -IncludeExchange -IncludeOneDrive -WhatIf
 
-# Phase 3b: Verify readiness before stripping licenses / deactivating the old account
+# Phase 3b: After server-side OneDrive Move/Copy finishes, confirm it in state.json
+pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase ConfirmOneDrive -ManifestPath "./output/transfer-manifest.json"
+
+# Phase 3c: Verify readiness before stripping licenses / deactivating the old account
 pwsh ./scripts/Start-M365PropertyTransfer.ps1 -Mode SoloAdmin -Phase Verify -ManifestPath "./output/transfer-manifest.json"
 ```
 

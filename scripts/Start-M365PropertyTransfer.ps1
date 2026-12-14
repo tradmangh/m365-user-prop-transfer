@@ -19,7 +19,7 @@ param(
     [string]$Mode,
 
     [Parameter(Mandatory)]
-    [ValidateSet('Discover', 'DryRun', 'Execute', 'Verify')]
+    [ValidateSet('Discover', 'DryRun', 'Execute', 'ConfirmOneDrive', 'Verify')]
     [string]$Phase,
 
     [string]$TenantId,
@@ -41,7 +41,8 @@ param(
     [switch]$IncludeExternalShares,
     [switch]$SendNotifications,
     [switch]$RemoveSourceOwner,
-    [switch]$IncludeExchange
+    [switch]$IncludeExchange,
+    [switch]$IncludeOneDrive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -106,9 +107,19 @@ switch ($Phase) {
             -SendNotifications:$SendNotifications `
             -RemoveSourceOwner:$RemoveSourceOwner `
             -IncludeExchange:$IncludeExchange `
+            -IncludeOneDrive:$IncludeOneDrive `
             -WhatIf:$WhatIfPreference | Out-Null
 
         Write-Host "`nExecution pass finished. Run -Phase Verify to check readiness before stripping licenses." -ForegroundColor Green
+    }
+
+    'ConfirmOneDrive' {
+        if (-not (Test-Path $ManifestPath)) {
+            throw "Manifest not found at '$ManifestPath'. Run -Phase Discover first."
+        }
+        $manifest = Get-Content -Path $ManifestPath -Raw | ConvertFrom-Json
+        Confirm-M365OneDriveTransfer -Manifest $manifest -StatePath $StatePath -WhatIf:$WhatIfPreference | Out-Null
+        Write-Host "Run -Phase Verify to confirm updated readiness status." -ForegroundColor Cyan
     }
 
     'Verify' {
